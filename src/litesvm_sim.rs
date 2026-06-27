@@ -55,6 +55,10 @@ pub struct SimOutcome {
 pub struct Simulator {
     svm: Mutex<LiteSVM>,
     wsol_ata: Pubkey,
+    /// Retained for construction symmetry. The drop-on-revert decision now
+    /// lives in `simulate()` (always drop) and the can't-run decision lives in
+    /// the worker (`CalcCtx::sim_fail_closed`), so this field is not read here.
+    #[allow(dead_code)]
     fail_closed: bool,
     /// Live mainnet slot from the Yellowstone gRPC stream (zero RPC).
     current_slot: Arc<AtomicU64>,
@@ -244,6 +248,7 @@ impl Simulator {
                 let cu = info.meta.compute_units_consumed;
 
                 if wsol_after < min_acceptable_out {
+                    metrics.sim_unprofitable.fetch_add(1, Ordering::Relaxed);
                     metrics.tx_dropped.fetch_add(1, Ordering::Relaxed);
                     anyhow::bail!(
                         "sim unprofitable: wsol_after={} < min={}",
@@ -251,29 +256,37 @@ impl Simulator {
                         min_acceptable_out
                     );
                 }
+                metrics.sim_ok.fetch_add(1, Ordering::Relaxed);
                 Ok(SimOutcome {
                     compute_units: cu,
                     wsol_after,
                 })
             }
             Err(meta) => {
-                if self.fail_closed {
-                    anyhow::bail!(
-                        "sim reverted: err={:?} logs={:#?}",
-                        meta.err,
-                        meta.meta.logs
-                    );
+                // Per operator decision every revert is dropped (fail_closed is
+                // honoured for the can-the-sim-even-run path in the worker, not
+                // here). Classify the cause for the metrics funnel.
+                //
+                // The Jupiter/Anchor slippage error surfaces as a custom program
+                // error 6001 (hex 0x1771 == 6001 decimal). Debug-formatting the
+                // TransactionError yields `...Custom(6001)` regardless of which
+                // granular solana-* crate litesvm pulls in, so a substring match
+                // keeps this version-agnostic.
+                let err_dbg = format!("{:?}", meta.err);
+                let is_slippage =
+                    err_dbg.contains("Custom(6001)") || err_dbg.contains("Custom(6000)");
+                if is_slippage {
+                    metrics.sim_slippage.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    warn!(
-                        err = ?meta.err,
-                        logs = ?meta.meta.logs,
-                        "sim reverted but fail_open=true, allowing send"
-                    );
-                    Ok(SimOutcome {
-                        compute_units: meta.meta.compute_units_consumed,
-                        wsol_after: 0,
-                    })
+                    metrics.sim_reverted.fetch_add(1, Ordering::Relaxed);
                 }
+                metrics.tx_dropped.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!(
+                    "sim reverted (slippage={}): err={} logs={:#?}",
+                    is_slippage,
+                    err_dbg,
+                    meta.meta.logs
+                );
             }
         }
     }

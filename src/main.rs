@@ -202,6 +202,7 @@ async fn async_main(config: config::Config) -> Result<()> {
         user_pubkey: trading_keypair.pubkey().to_string(),
         sim_cache,
         sim_pool,
+        sim_fail_closed: config.simulation.fail_closed,
         template_store,
     });
 

@@ -138,6 +138,10 @@ struct QuotePair {
 struct ReadyInstruction {
     swap_ixs: SwapInstructionsResponse,
     hop_count: usize,
+    /// On-chain floor (input + tip + base fee) for this opportunity. Passed to
+    /// the LiteSVM gate as `min_acceptable_out` so the sim drops any tx that
+    /// would land below break-even.
+    min_out: u64,
     arrived_at: Instant,
     waited_for_slot: bool,
 }
@@ -156,10 +160,15 @@ pub struct CalcCtx {
     pub jito_grpc_limiter: Option<Arc<Mutex<RateLimiter>>>,
     pub cu_limits: Vec<u32>,
     pub user_pubkey: String,
-    #[allow(dead_code)]
+    /// Yellowstone-fed account cache that backs the LiteSVM gate. `None` when
+    /// `simulation.enabled = false` (sim gate disabled, tx sent unsimulated).
     pub sim_cache: Option<Arc<AccountCache>>,
-    #[allow(dead_code)]
+    /// Pool of LiteSVM simulators. `None` when the sim gate is disabled.
     pub sim_pool: Option<Arc<SimulatorPool>>,
+    /// When the sim *cannot run* (e.g. ALTs fail to resolve), `true` drops the
+    /// tx; `false` forwards it to Jito unsimulated. Mirrors
+    /// `config.simulation.fail_closed`.
+    pub sim_fail_closed: bool,
     pub template_store: Arc<TemplateStore>,
 }
 
@@ -352,6 +361,10 @@ pub fn spawn_workers(
                 let keypair = ctx_c.trading_keypair.clone();
                 let alt = ctx_c.alt_cache.clone();
                 let rpc = ctx_c.rpc_client.clone();
+                // Captured before `swap_ixs` is moved into the build closure so
+                // the sim gate can resolve the same ALTs the tx was compiled with.
+                let min_out = item.min_out;
+                let alt_addrs = item.swap_ixs.address_lookup_table_addresses.clone();
                 let swap_ixs = item.swap_ixs;
 
                 let tx = match tokio::task::spawn_blocking(move || {
@@ -402,6 +415,51 @@ pub fn spawn_workers(
 
                 met_c.calc_done.fetch_add(1, Ordering::Relaxed);
 
+                // ── LiteSVM pre-flight simulation gate ────────────────────────
+                // Replay the exact tx on real DEX bytecode using Yellowstone-fed
+                // account state (zero RPC on the hot path). Drops anything that
+                // reverts — including the Jupiter slippage error 6001/0x1771,
+                // meaning the edge vanished between quote and send — or that
+                // would land below the on-chain floor. PMM routes are simulated
+                // too (no bypass). When the sim cannot run (ALTs fail to
+                // resolve) the outcome follows `sim_fail_closed`.
+                if let (Some(sim_pool), Some(sim_cache)) =
+                    (ctx_c.sim_pool.clone(), ctx_c.sim_cache.clone())
+                {
+                    let sim = sim_pool.acquire();
+                    let alt_cache = ctx_c.alt_cache.clone();
+                    let rpc = ctx_c.rpc_client.clone();
+                    let fail_closed = ctx_c.sim_fail_closed;
+                    let met_sim = met_c.clone();
+                    let tx_sim = tx.clone();
+
+                    let pass = tokio::task::spawn_blocking(move || {
+                        let alts = match crate::litesvm_sim::resolve_alts(
+                            &alt_addrs, &alt_cache, &rpc,
+                        ) {
+                            Ok(a) => a,
+                            Err(_) => {
+                                met_sim.sim_alt_fail.fetch_add(1, Ordering::Relaxed);
+                                if fail_closed {
+                                    met_sim.tx_dropped.fetch_add(1, Ordering::Relaxed);
+                                    return false; // can't run sim → drop
+                                }
+                                return true; // fail-open → send unsimulated
+                            }
+                        };
+                        // simulate() owns its own drop/classification metrics
+                        // (sim_ok / sim_slippage / sim_reverted / sim_unprofitable).
+                        sim.simulate(&tx_sim, &alts, &sim_cache, min_out, &met_sim)
+                            .is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
+
+                    if !pass {
+                        continue;
+                    }
+                }
+
                 let result = if use_grpc {
                     match &ctx_c.jito_grpc {
                         Some(grpc) => grpc.send_bundle(&tx).await,
@@ -432,12 +490,14 @@ pub fn spawn_workers(
 fn push_to_queue(
     swap_ixs: SwapInstructionsResponse,
     hop_count: usize,
+    min_out: u64,
     pipeline: &Pipeline,
     metrics: &Metrics,
 ) {
     let item = ReadyInstruction {
         swap_ixs,
         hop_count,
+        min_out,
         arrived_at: Instant::now(),
         waited_for_slot: false,
     };
@@ -564,7 +624,7 @@ pub async fn scan_all_tokens(
                     metrics.ix_from_ram.fetch_add(1, Ordering::Relaxed);
                     metrics.swap_ix_ok.fetch_add(1, Ordering::Relaxed);
                     ctx.template_store.record_route_hit(sig);
-                    push_to_queue(patched, hop_count, pipeline, metrics);
+                    push_to_queue(patched, hop_count, on_chain_floor, pipeline, metrics);
                     continue;
                 }
                 // Patching failed (no offsets discovered): fall through to Tier-2.
@@ -590,7 +650,7 @@ pub async fn scan_all_tokens(
                             metrics.ix_from_ram.fetch_add(1, Ordering::Relaxed);
                             metrics.swap_ix_ok.fetch_add(1, Ordering::Relaxed);
                             ctx.template_store.record_route_hit(tmpl.route_signature);
-                            push_to_queue(patched, hop_count, pipeline, metrics);
+                            push_to_queue(patched, hop_count, on_chain_floor, pipeline, metrics);
                             continue;
                         }
                     }
@@ -667,6 +727,7 @@ pub async fn scan_all_tokens(
             let item = ReadyInstruction {
                 swap_ixs,
                 hop_count,
+                min_out: on_chain_floor,
                 arrived_at: std::time::Instant::now(),
                 waited_for_slot: false,
             };
