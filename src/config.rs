@@ -78,6 +78,12 @@ pub struct SimulationConfig {
     /// subscribed for live Yellowstone updates.
     #[serde(default = "default_dex_dir")]
     pub dex_dir: String,
+    /// JSON file (array of `{pubkey, owner, params}`) describing the pools to
+    /// load into the simulator. This is the automatic loader: every vault /
+    /// oracle / ALT in the file is pre-fetched and the mutable accounts are
+    /// live-subscribed on Yellowstone. Empty string disables it.
+    #[serde(default = "default_pools_file")]
+    pub pools_file: String,
     /// When sim reverts or errors, `fail_closed=true` drops the send (safest);
     /// `false` logs and forwards to Jito anyway (useful during rollout).
     #[serde(default = "default_true")]
@@ -98,6 +104,7 @@ impl Default for SimulationConfig {
             enabled: false,
             so_dir: default_so_dir(),
             dex_dir: default_dex_dir(),
+            pools_file: default_pools_file(),
             fail_closed: true,
             workers: default_workers(),
         }
@@ -110,6 +117,10 @@ fn default_so_dir() -> String {
 
 fn default_dex_dir() -> String {
     "vendor/litesvm/dex".to_string()
+}
+
+fn default_pools_file() -> String {
+    "pools.json".to_string()
 }
 
 fn default_true() -> bool {
