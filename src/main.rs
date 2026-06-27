@@ -145,9 +145,24 @@ async fn async_main(config: config::Config) -> Result<()> {
             cache.seed_slot(s);
         }
 
+        // Two pool sources, both optional:
+        //   • dex_dir  — hand-written per-pool TOMLs (legacy)
+        //   • pools_file (pools.json) — automatic loader for the Metis pool dump
         let dex_pools = dex_accounts::load(&config.simulation.dex_dir);
+        let json_pools = if config.simulation.pools_file.is_empty() {
+            dex_accounts::DexPools { all_accounts: vec![], subscribe_accounts: vec![], alt_addresses: vec![] }
+        } else {
+            dex_accounts::load_pools_json(&config.simulation.pools_file)
+        };
+
+        // Live-subscribe every mutable account (vaults/oracle/state/…) from both
+        // sources. The owner-filter covers DEX-program-owned pool state; these
+        // are the SPL-Token-owned vaults it cannot see.
         let mut live_extra = vec![wsol_ata];
         live_extra.extend_from_slice(&dex_pools.subscribe_accounts);
+        live_extra.extend_from_slice(&json_pools.subscribe_accounts);
+        live_extra.sort_unstable();
+        live_extra.dedup();
 
         cache.spawn_subscription(
             config.yellowstone_grpc.endpoint.clone(),
@@ -173,7 +188,28 @@ async fn async_main(config: config::Config) -> Result<()> {
             }
         }
         warm.extend_from_slice(&dex_pools.all_accounts);
+        warm.extend_from_slice(&json_pools.all_accounts);
         cache.prefetch(&warm);
+
+        // Pre-resolve every pool's ALT into the AltCache so the first sim that
+        // touches it doesn't pay a blocking RPC round-trip on the hot path.
+        let mut alt_addrs = dex_pools.alt_addresses.clone();
+        alt_addrs.extend_from_slice(&json_pools.alt_addresses);
+        alt_addrs.sort_unstable();
+        alt_addrs.dedup();
+        let mut alt_ok = 0usize;
+        for alt in &alt_addrs {
+            if alt_cache.get_or_fetch(alt, &rpc_client).is_ok() {
+                alt_ok += 1;
+            }
+        }
+        eprintln!(
+            "[sim] pools loaded | live_subs(json)={} prefetch(json)={} alts_resolved={}/{}",
+            json_pools.subscribe_accounts.len(),
+            json_pools.all_accounts.len(),
+            alt_ok,
+            alt_addrs.len(),
+        );
 
         let pool = litesvm_sim::SimulatorPool::new(
             config.simulation.workers,
@@ -202,6 +238,7 @@ async fn async_main(config: config::Config) -> Result<()> {
         user_pubkey: trading_keypair.pubkey().to_string(),
         sim_cache,
         sim_pool,
+        sim_fail_closed: config.simulation.fail_closed,
         template_store,
     });
 

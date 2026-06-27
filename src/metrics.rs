@@ -60,6 +60,19 @@ pub struct Metrics {
     pub dropped_account_locks: AtomicU64,
     pub calc_done: AtomicU64,
 
+    // ── Stage 2.5: LiteSVM pre-flight simulation gate ─────────────────────────
+    /// Tx simulated cleanly and stayed profitable → forwarded to Jito.
+    pub sim_ok: AtomicU64,
+    /// Tx reverted with the Jupiter slippage error (custom 6001 / 0x1771).
+    /// The arb edge disappeared between quote and send — dropped.
+    pub sim_slippage: AtomicU64,
+    /// Tx reverted for some other reason (bad account, program error) — dropped.
+    pub sim_reverted: AtomicU64,
+    /// Tx executed but left less WSOL than the on-chain floor → dropped.
+    pub sim_unprofitable: AtomicU64,
+    /// ALTs could not be resolved for the sim. Handled per `fail_closed`.
+    pub sim_alt_fail: AtomicU64,
+
     // ── Stage 3: Jito send ────────────────────────────────────────────────────
     pub rate_requeued: AtomicU64,
     pub jito_send_failed: AtomicU64,
@@ -98,6 +111,11 @@ impl Metrics {
             tx_too_large: AtomicU64::new(0),
             dropped_account_locks: AtomicU64::new(0),
             calc_done: AtomicU64::new(0),
+            sim_ok: AtomicU64::new(0),
+            sim_slippage: AtomicU64::new(0),
+            sim_reverted: AtomicU64::new(0),
+            sim_unprofitable: AtomicU64::new(0),
+            sim_alt_fail: AtomicU64::new(0),
             rate_requeued: AtomicU64::new(0),
             jito_send_failed: AtomicU64::new(0),
             jito_sent: AtomicU64::new(0),
@@ -153,6 +171,12 @@ impl Metrics {
                 let jfail     = m.jito_send_failed.swap(0, Ordering::Relaxed);
                 let jito      = m.jito_sent.swap(0, Ordering::Relaxed);
 
+                let sim_ok    = m.sim_ok.swap(0, Ordering::Relaxed);
+                let sim_slip  = m.sim_slippage.swap(0, Ordering::Relaxed);
+                let sim_rev   = m.sim_reverted.swap(0, Ordering::Relaxed);
+                let sim_unp   = m.sim_unprofitable.swap(0, Ordering::Relaxed);
+                let sim_alt   = m.sim_alt_fail.swap(0, Ordering::Relaxed);
+
                 let ms_ms     = m.metis_fetch_ms_total.swap(0, Ordering::Relaxed);
                 let ms_n      = m.metis_fetch_samples.swap(0, Ordering::Relaxed);
 
@@ -181,6 +205,7 @@ FUNNEL    : profitable={profit}  drop_same_pool={drop_pool}  drop_multi_hop={dro
 PRE-QUEUE : swap_ix_ok={sw_ok}  swap_ix_fail={swap_fail} [timeout={sf_to} http={sf_http} net={sf_net} parse={sf_parse}] -> queue_in={q_in}  (depth_now={depth})\n  \
 IN-QUEUE  : stale={stale} (waited >{ttl_secs}s)\n  \
 TX-BUILD  : build_fail={build}  too_large={too_big}  too_many_locks={too_locks}  calc_ok={calc}\n  \
+SIM       : ok={sim_ok}  slippage_6001={sim_slip}  reverted={sim_rev}  unprofitable={sim_unp}  alt_fail={sim_alt}\n  \
 JITO      : sent={jito}  send_fail={jfail}  waited_for_slot={requeued}\n  \
 SWAP-IX   : avg_metis={avg_ms}ms"
                 );

@@ -77,8 +77,13 @@ bot_cpu_cores = [12,13,14,15,28,29,30,31]
 # هیچ سربار متقابلی با Metis ندارد).
 enabled = false
 so_dir = "/root/c/so"
-# fail_closed=true  (امن)  : اگر sim خطا داد ⇒ ارسال نکن
-# fail_closed=false (رول‌اوت) : اگر sim خطا داد ⇒ فقط log بزن و بفرست
+# فایل JSON استخرها (آرایه‌ی {pubkey, owner, params}). لودر اتومات:
+# همه‌ی vault/oracle/ALT داخل آن خودکار prefetch می‌شوند و حساب‌های متغیر
+# (vaultها) روی Yellowstone gRPC زنده subscribe می‌شوند. خالی = غیرفعال.
+pools_file = "pools.json"
+# fail_closed=true  (امن)  : اگر sim نتواند اجرا شود (مثلاً ALT حل نشد) ⇒ ارسال نکن
+# fail_closed=false (رول‌اوت) : اگر sim نتواند اجرا شود ⇒ بدون شبیه‌سازی بفرست
+# (هر revert صرف‌نظر از این تنظیم drop می‌شود)
 fail_closed = true
 
 [jito_grpc]
